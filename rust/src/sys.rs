@@ -37,6 +37,8 @@ pub enum SysError {
     Timeout { program: String, seconds: u64 },
     /// 写 `rc.conf` 前被安全校验拒绝，命令没有执行。
     Rejected(config::ConfigError),
+    /// 参数校验失败或前置依赖缺失，命令没有执行。
+    Invalid(String),
 }
 
 impl std::fmt::Display for SysError {
@@ -47,6 +49,7 @@ impl std::fmt::Display for SysError {
                 write!(f, "{program} did not finish within {seconds}s")
             }
             Self::Rejected(error) => write!(f, "{error}"),
+            Self::Invalid(message) => write!(f, "{message}"),
         }
     }
 }
@@ -557,6 +560,291 @@ impl<'a, R: Runner> Sys<'a, R> {
         self.call(&crate::wg::wg_quick_args(action, device))
     }
 
+    /// 读取当前所有忽略接口规则（`rc.conf` + `/usr/local/etc/networkmgr/unmanaged`）。
+    pub fn unmanaged_patterns(&self) -> Vec<String> {
+        let rc_val = self.sysrc_get(config::UNMANAGED_RC_VAR);
+        let file_content = fs::read_to_string(config::UNMANAGED_CONF_PATH).ok();
+        config::parse_unmanaged_patterns(&rc_val, file_content.as_deref())
+    }
+
+    /// 判断接口是否被排除出 NetworkMgr 管理。
+    pub fn is_interface_unmanaged(&self, nic: &str) -> bool {
+        let patterns = self.unmanaged_patterns();
+        config::is_interface_unmanaged(nic, &patterns)
+    }
+
+    /// 切换单块网卡是否受 NetworkMgr 管理（对齐 PR #136）。
+    pub fn set_interface_managed(&self, nic: &str, managed: bool) -> Result<(), SysError> {
+        let valid_nic = crate::validate::interface(nic).map_err(SysError::Invalid)?;
+        let existing = self.sysrc_get(config::UNMANAGED_RC_VAR);
+        match config::update_unmanaged_rc_value(&existing, &valid_nic, managed)
+            .map_err(SysError::Invalid)?
+        {
+            Some(new_val) => self.sysrc_set(config::UNMANAGED_RC_VAR, &new_val)?,
+            None => {
+                if !existing.trim().is_empty() {
+                    self.sysrc_unset(config::UNMANAGED_RC_VAR)?;
+                }
+            }
+        }
+        if managed {
+            if let Ok(content) = fs::read_to_string(config::UNMANAGED_CONF_PATH) {
+                if let Some(updated) = config::remove_unmanaged_file_entry(&content, &valid_nic) {
+                    let _ = fs::write(config::UNMANAGED_CONF_PATH, updated);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 读取一块网卡的实时状态、地址、MAC、媒体、网关与 `rc.conf` 方式。
+    pub fn interface_details(&self, nic: &str) -> ifconfig::InterfaceDetails {
+        let ifconfig_text = self.ifconfig(nic);
+        let netstat_text = self.netstat_rn();
+        let rc_nic = crate::validate::rc_conf_interface(nic);
+        let rc_v4 = self.sysrc_get(&format!("ifconfig_{rc_nic}"));
+        let rc_v6 = self.sysrc_get(&format!("ifconfig_{rc_nic}_ipv6"));
+        ifconfig::parse_interface_details(nic, &ifconfig_text, &netstat_text, &rc_v4, &rc_v6)
+    }
+
+    /// 启用接口（`service netif start <nic>`）。
+    pub fn interface_enable(&self, nic: &str) -> Result<(), SysError> {
+        let valid = crate::validate::interface(nic).map_err(SysError::Invalid)?;
+        self.service_iface("netif", "start", &valid)
+    }
+
+    /// 禁用接口（`ifconfig <nic> down`）。
+    pub fn interface_disable(&self, nic: &str) -> Result<(), SysError> {
+        let valid = crate::validate::interface(nic).map_err(SysError::Invalid)?;
+        let _ = self.ifconfig_args(&[&valid, "down"]);
+        Ok(())
+    }
+
+    /// 保存并同步每接口 IPv4 / IPv6 静态路由到文件、`rc.conf` 与实时路由表。
+    pub fn apply_interface_routes_rc(
+        &self,
+        nic: &str,
+        r4: &[config::Ipv4Route],
+        r6: &[config::Ipv6Route],
+    ) -> Result<(), SysError> {
+        let valid_nic = crate::validate::interface(nic).map_err(SysError::Invalid)?;
+        let rc_nic = crate::validate::rc_conf_interface(&valid_nic);
+        let cur4 = self.sysrc_get("static_routes");
+        let cur6 = self.sysrc_get("ipv6_static_routes");
+        let (sets, unsets) = config::plan_rc_conf_routes(&rc_nic, &cur4, &cur6, r4, r6)
+            .map_err(SysError::Invalid)?;
+        config::write_interface_routes_file(
+            &valid_nic,
+            r4,
+            r6,
+            std::path::Path::new(config::INTERFACE_ROUTES_DIR),
+        )
+        .map_err(SysError::Invalid)?;
+        for var in unsets {
+            let _ = self.sysrc_unset(&var);
+        }
+        for (name, val) in sets {
+            self.sysrc_set(&name, &val)?;
+        }
+        for rt in r4 {
+            let _ = self.run(
+                "route",
+                &["-n", "add", "-net", &rt.network, &rt.gateway, &rt.netmask],
+            );
+        }
+        for rt6 in r6 {
+            let dest = format!(
+                "{}/{}",
+                rt6.network.split('/').next().unwrap_or(""),
+                rt6.prefixlen
+            );
+            let _ = self.run("route", &["-n", "add", "-inet6", &dest, &rt6.gateway]);
+        }
+        Ok(())
+    }
+
+    /// 读取已保存的 Wi-Fi 网络；`wpa_cli` 不可用时回退解析 `/etc/wpa_supplicant.conf`。
+    ///
+    /// 返回 `(entries, used_offline_fallback)`，其中条目为 `(ssid, status, daemon_online)`。
+    pub fn saved_wifi_networks(&self, nic: &str) -> (Vec<(String, &'static str, bool)>, bool) {
+        let raw = self.wpa_list_networks(nic);
+        if !raw.trim().is_empty() && !raw.contains("FAIL") {
+            let mut entries = Vec::new();
+            for line in raw.lines().skip(1) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 2 {
+                    let ssid = wpa::printf_decode(cols[1]);
+                    if ssid.is_empty() {
+                        continue;
+                    }
+                    let flags = cols.get(3).copied().unwrap_or("");
+                    let status = if flags.contains("CURRENT") {
+                        "Connected"
+                    } else if flags.contains("DISABLED") {
+                        "Disabled"
+                    } else {
+                        "Saved"
+                    };
+                    entries.push((ssid, status, true));
+                }
+            }
+            return (entries, false);
+        }
+        let Ok(conf) = fs::read_to_string("/etc/wpa_supplicant.conf") else {
+            return (Vec::new(), true);
+        };
+        let entries = wpa::parse_wpa_conf_ssids(&conf)
+            .into_iter()
+            .map(|ssid| (ssid, "Saved (daemon offline)", false))
+            .collect();
+        (entries, true)
+    }
+
+    /// 探测 WireGuard、OpenVPN 与 IPsec/L2TP 后端是否已安装。
+    pub fn vpn_backends_installed(&self) -> (bool, bool, bool) {
+        let wg_ok = command_exists("wg-quick") && command_exists("wg");
+        let ovpn_ok = command_exists("openvpn");
+        let ipsec_ok =
+            command_exists("swanctl") || command_exists("ipsec") || command_exists("mpd5");
+        (wg_ok, ovpn_ok, ipsec_ok)
+    }
+
+    /// 聚合发现 WireGuard / OpenVPN / IPsec 三类 VPN 配置。
+    pub fn all_vpn_profiles(&self) -> Vec<crate::vpn::VpnProfile> {
+        let mut profiles = Vec::new();
+
+        // WireGuard
+        let wg_dir = std::path::Path::new(crate::vpn::WG_CONFIG_DIR);
+        for (name, content, connected) in self.wg_configs(wg_dir) {
+            let id = crate::wg::device_name(&name);
+            let path = wg_dir.join(&name).to_string_lossy().into_owned();
+            profiles.push(crate::vpn::parse_wg_summary(
+                &id, &content, &path, connected,
+            ));
+        }
+
+        // OpenVPN
+        let ovpn_dir = std::path::Path::new(crate::vpn::OPENVPN_CONFIG_DIR);
+        if let Ok(entries) = fs::read_dir(ovpn_dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".ovpn") || n.ends_with(".conf"))
+                .collect();
+            names.sort();
+            for name in names {
+                let path = ovpn_dir.join(&name);
+                if let Ok(content) = fs::read_to_string(&path) {
+                    let id = crate::vpn::sanitize_profile_id(&name);
+                    let pid_file = format!("{}/openvpn-{id}.pid", crate::vpn::OPENVPN_PID_DIR);
+                    let connected = pid_file_alive(&pid_file);
+                    profiles.push(crate::vpn::parse_openvpn_summary(
+                        &id,
+                        &content,
+                        &path.to_string_lossy(),
+                        connected,
+                    ));
+                }
+            }
+        }
+
+        // IPsec / L2TP
+        let ipsec_dir = std::path::Path::new(crate::vpn::IPSEC_CONFIG_DIR);
+        if let Ok(entries) = fs::read_dir(ipsec_dir) {
+            let mut names: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".ipsec") || n.ends_with(".conf") || n.ends_with(".sswan"))
+                .collect();
+            names.sort();
+            for name in names {
+                let path = ipsec_dir.join(&name);
+                if let Ok(content) = fs::read_to_string(&path) {
+                    let id = crate::vpn::sanitize_profile_id(&name);
+                    let pid_file = format!("{}/{id}.pid", crate::vpn::IPSEC_RUN_DIR);
+                    let connected = pid_file_alive(&pid_file);
+                    profiles.push(crate::vpn::parse_ipsec_summary(
+                        &id,
+                        &content,
+                        &path.to_string_lossy(),
+                        connected,
+                    ));
+                }
+            }
+        }
+
+        profiles
+    }
+
+    /// 启动 OpenVPN 隧道（后台 daemon，写 PID 至 `/var/run/openvpn-<id>.pid`）。
+    pub fn openvpn_connect(&self, id: &str, config_path: &str) -> Result<(), SysError> {
+        let safe_id = crate::vpn::sanitize_profile_id(id);
+        let pid_file = format!("{}/openvpn-{safe_id}.pid", crate::vpn::OPENVPN_PID_DIR);
+        self.call(&[
+            "openvpn".to_string(),
+            "--config".to_string(),
+            config_path.to_string(),
+            "--daemon".to_string(),
+            "--writepid".to_string(),
+            pid_file,
+        ])
+    }
+
+    /// 断开 OpenVPN 隧道。
+    pub fn openvpn_disconnect(&self, id: &str) -> Result<(), SysError> {
+        let safe_id = crate::vpn::sanitize_profile_id(id);
+        let pid_file = format!("{}/openvpn-{safe_id}.pid", crate::vpn::OPENVPN_PID_DIR);
+        if let Ok(raw) = fs::read_to_string(&pid_file) {
+            let pid = raw.trim();
+            if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
+                let _ = self.run("kill", &["-TERM", pid]);
+                let _ = fs::remove_file(&pid_file);
+                return Ok(());
+            }
+        }
+        Err(SysError::Invalid(format!(
+            "OpenVPN profile {safe_id} is not running."
+        )))
+    }
+
+    /// 启动 IPsec / L2TP 隧道（根据后端选择 `swanctl` 或 `ipsec up`）。
+    pub fn ipsec_connect(&self, id: &str, _protocol: &str) -> Result<(), SysError> {
+        let safe_id = crate::vpn::sanitize_profile_id(id);
+        if command_exists("swanctl") {
+            self.call(&[
+                "swanctl".to_string(),
+                "--initiate".to_string(),
+                "--child".to_string(),
+                safe_id,
+            ])
+        } else if command_exists("ipsec") {
+            self.call(&["ipsec".to_string(), "up".to_string(), safe_id])
+        } else {
+            Err(SysError::Invalid(
+                "StrongSwan / mpd5 is not installed on this system.".to_string(),
+            ))
+        }
+    }
+
+    /// 断开 IPsec / L2TP 隧道。
+    pub fn ipsec_disconnect(&self, id: &str) -> Result<(), SysError> {
+        let safe_id = crate::vpn::sanitize_profile_id(id);
+        if command_exists("swanctl") {
+            self.call(&[
+                "swanctl".to_string(),
+                "--terminate".to_string(),
+                "--child".to_string(),
+                safe_id,
+            ])
+        } else if command_exists("ipsec") {
+            self.call(&["ipsec".to_string(), "down".to_string(), safe_id])
+        } else {
+            Err(SysError::Invalid(
+                "StrongSwan / mpd5 is not installed on this system.".to_string(),
+            ))
+        }
+    }
+
     /// 组装一次完整的托盘状态，等价 `net_api.tray_state()`。
     pub fn tray_state(&self) -> TrayState {
         let netstat = self.netstat_rn();
@@ -616,6 +904,40 @@ fn restrict_permissions(path: &str) {
 
 #[cfg(not(unix))]
 fn restrict_permissions(_path: &str) {}
+
+fn command_exists(name: &str) -> bool {
+    for dir in [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ] {
+        let candidate = std::path::Path::new(dir).join(name);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+fn pid_file_alive(path: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let pid = raw.trim();
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
 
 #[cfg(test)]
 mod tests {

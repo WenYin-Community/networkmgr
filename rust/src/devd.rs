@@ -52,6 +52,10 @@ pub trait DevdEnv {
     fn netstat_rn(&self) -> String;
     fn service(&self, name: &str, action: &str, iface: Option<&str>) -> bool;
     fn pccard_ether(&self, nic: &str, action: &str) -> bool;
+    /// 返回被排除出 NetworkMgr 管理的接口名或 glob 模式列表（对齐 PR #136）。
+    fn unmanaged_patterns(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// 真正执行系统命令与文件操作。
@@ -139,6 +143,10 @@ impl<R: Runner> DevdEnv for RealEnv<'_, R> {
 
     fn pccard_ether(&self, nic: &str, action: &str) -> bool {
         self.sys.pccard_ether(nic, action)
+    }
+
+    fn unmanaged_patterns(&self) -> Vec<String> {
+        self.sys.unmanaged_patterns()
     }
 }
 
@@ -229,6 +237,10 @@ pub fn attach(env: &dyn DevdEnv, nic: &str) {
     if is_not_nic(nic) {
         return;
     }
+    let unmanaged = env.unmanaged_patterns();
+    if crate::config::is_interface_unmanaged(nic, &unmanaged) {
+        return;
+    }
     let rc_content = rc_conf_content(env);
 
     if is_wifi_driver(nic) {
@@ -255,6 +267,10 @@ pub fn attach(env: &dyn DevdEnv, nic: &str) {
             if !rc_content.contains(&wlan) {
                 env.sysrc_set(&format!("wlans_{nic}"), &wlan);
                 env.sysrc_set(&format!("ifconfig_{wlan}"), "WPA DHCP");
+                // 对齐上游 PR #139：新声明无线接口默认开启 IPv6 SLAAC。
+                if !rc_content.contains(&format!("ifconfig_{wlan}_ipv6=")) {
+                    env.sysrc_set(&format!("ifconfig_{wlan}_ipv6"), "inet6 accept_rtadv");
+                }
                 break;
             }
         }
@@ -264,6 +280,10 @@ pub fn attach(env: &dyn DevdEnv, nic: &str) {
     } else {
         if !rc_content.contains(&format!("ifconfig_{nic}=")) {
             env.sysrc_set(&format!("ifconfig_{nic}"), "DHCP");
+            // 对齐上游 PR #139：新声明有线接口默认开启 IPv6 SLAAC。
+            if !rc_content.contains(&format!("ifconfig_{nic}_ipv6=")) {
+                env.sysrc_set(&format!("ifconfig_{nic}_ipv6"), "inet6 accept_rtadv");
+            }
         }
         env.pccard_ether(nic, "start");
     }
@@ -272,6 +292,9 @@ pub fn attach(env: &dyn DevdEnv, nic: &str) {
 /// `link-up`：网线重新插上时的恢复动作。
 pub fn link_up(env: &dyn DevdEnv, nic: &str) {
     if is_not_nic(nic) {
+        return;
+    }
+    if crate::config::is_interface_unmanaged(nic, &env.unmanaged_patterns()) {
         return;
     }
     let marker = format!("{LINK_DOWN_MARKER}{nic}");
@@ -293,6 +316,10 @@ pub fn link_down(env: &dyn DevdEnv, nic: &str) {
     if is_not_nic(nic) {
         return;
     }
+    let unmanaged = env.unmanaged_patterns();
+    if crate::config::is_interface_unmanaged(nic, &unmanaged) {
+        return;
+    }
     let defaults: String = env
         .netstat_rn()
         .lines()
@@ -306,7 +333,9 @@ pub fn link_down(env: &dyn DevdEnv, nic: &str) {
     let leftover = env.ifconfig_list_ether().replace(nic, "");
     let nic_list: BTreeSet<String> = leftover
         .split_whitespace()
-        .filter(|name| !is_not_nic(name))
+        .filter(|name| {
+            !is_not_nic(name) && !crate::config::is_interface_unmanaged(name, &unmanaged)
+        })
         .map(str::to_string)
         .collect();
     if nic_list.is_empty() {
@@ -466,6 +495,21 @@ mod tests {
             self.record(format!("/etc/pccard_ether {nic} {action}"));
             true
         }
+
+        fn unmanaged_patterns(&self) -> Vec<String> {
+            let rc = self
+                .files
+                .borrow()
+                .get("sysrc:networkmgr_ignore_interfaces")
+                .cloned()
+                .unwrap_or_default();
+            let file = self
+                .files
+                .borrow()
+                .get(crate::config::UNMANAGED_CONF_PATH)
+                .cloned();
+            crate::config::parse_unmanaged_patterns(&rc, file.as_deref())
+        }
     }
 
     #[test]
@@ -502,6 +546,7 @@ mod tests {
             env.calls(),
             vec![
                 "sysrc ifconfig_em0=DHCP".to_string(),
+                "sysrc ifconfig_em0_ipv6=inet6 accept_rtadv".to_string(),
                 "/etc/pccard_ether em0 start".to_string(),
             ]
         );
@@ -527,6 +572,7 @@ mod tests {
         assert!(calls.contains(&format!("chmod 0600 {WPA_CONF}")));
         assert!(calls.contains(&"sysrc wlans_ath0=wlan0".to_string()));
         assert!(calls.contains(&"sysrc ifconfig_wlan0=WPA DHCP".to_string()));
+        assert!(calls.contains(&"sysrc ifconfig_wlan0_ipv6=inet6 accept_rtadv".to_string()));
         assert!(calls.contains(&"/etc/pccard_ether ath0 startchildren".to_string()));
         assert!(calls.contains(&"ifconfig ath0 up".to_string()));
     }
@@ -593,5 +639,25 @@ mod tests {
         let env = FakeEnv::default().with_output("netstat -rn", "default 192.0.2.1 UGS em1\n");
         link_down(&env, "em0");
         assert_eq!(env.calls(), vec!["netstat -rn".to_string()]);
+    }
+
+    #[test]
+    fn devd_skips_unmanaged_interfaces_and_keeps_existing_ipv6() {
+        let env = FakeEnv::default()
+            .with_file("sysrc:networkmgr_ignore_interfaces", "em0\n")
+            .with_file("/etc/rc.conf", "ifconfig_em1_ipv6=\"inet6 2001:db8::1\"\n");
+        attach(&env, "em0");
+        link_up(&env, "em0");
+        link_down(&env, "em0");
+        assert!(env.calls().is_empty());
+
+        attach(&env, "em1");
+        assert_eq!(
+            env.calls(),
+            vec![
+                "sysrc ifconfig_em1=DHCP".to_string(),
+                "/etc/pccard_ether em1 start".to_string(),
+            ]
+        );
     }
 }

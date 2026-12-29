@@ -306,6 +306,44 @@ pub fn scan_networks(text: &str, noise: i32) -> BTreeMap<String, ScanResult> {
     networks
 }
 
+/// 从 `/etc/wpa_supplicant.conf` 离线解析已保存网络的 SSID 列表（去重保序）。
+///
+/// 当 `wpa_supplicant` 守护进程未运行时，供“已保存 Wi-Fi 网络”卡片回退展示。
+pub fn parse_wpa_conf_ssids(text: &str) -> Vec<String> {
+    let mut ssids = Vec::new();
+    let mut in_network = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if line.starts_with("network=") && line.contains('{') {
+            in_network = true;
+            continue;
+        }
+        if in_network && line.starts_with('}') {
+            in_network = false;
+            continue;
+        }
+        if in_network {
+            if let Some(rest) = line.strip_prefix("ssid=") {
+                let value = rest.trim();
+                let decoded = if let Some(inner) =
+                    value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                {
+                    printf_decode(inner)
+                } else {
+                    continue;
+                };
+                if !decoded.is_empty() && !ssids.iter().any(|s| s == &decoded) {
+                    ssids.push(decoded);
+                }
+            }
+        }
+    }
+    ssids
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +576,27 @@ mod tests {
     fn enterprise_and_missing_passphrases_are_rejected() {
         assert!(connect_fields("Corp", "WPA2-EAP", None).is_none());
         assert!(connect_fields("Home", "WPA2-PSK", None).is_none());
+    }
+
+    #[test]
+    fn parses_ssids_from_wpa_supplicant_conf_offline() {
+        let conf = concat!(
+            "ctrl_interface=/var/run/wpa_supplicant\n",
+            "network={\n",
+            "    ssid=\"HomeWiFi\"\n",
+            "    psk=\"secret\"\n",
+            "}\n",
+            "network={\n",
+            "    ssid=\"\\xe4\\xb8\\xad\\xe6\\x96\\x87\"\n",
+            "    key_mgmt=NONE\n",
+            "}\n",
+            "network={\n",
+            "    ssid=\"HomeWiFi\"\n",
+            "}\n",
+        );
+        assert_eq!(
+            parse_wpa_conf_ssids(conf),
+            vec!["HomeWiFi".to_string(), "中文".to_string()]
+        );
     }
 }

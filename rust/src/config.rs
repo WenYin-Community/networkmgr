@@ -8,8 +8,345 @@
 //! `net_api.py`（`save_psk_network` / `save_open_network` / `save_eap_network`）。
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
 
+use crate::validate;
 use crate::wpa::{plain_quoted, quoted};
+
+/// `rc.conf` 中排除出 NetworkMgr 管理的接口列表变量（对齐 PR #136）。
+pub const UNMANAGED_RC_VAR: &str = "networkmgr_ignore_interfaces";
+/// 可选的独立忽略接口配置文件（每行一个接口名或 glob 通配符，支持 `#` 注释）。
+pub const UNMANAGED_CONF_PATH: &str = "/usr/local/etc/networkmgr/unmanaged";
+/// 每接口静态路由持久化目录（与 Python 版格式兼容）。
+pub const INTERFACE_ROUTES_DIR: &str = "/usr/local/etc/networkmgr/routes";
+
+/// 一条 IPv4 静态路由（`net,mask,gw`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv4Route {
+    pub network: String,
+    pub netmask: String,
+    pub gateway: String,
+}
+
+/// 一条 IPv6 静态路由（`prefix,prefixlen,gw`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ipv6Route {
+    pub network: String,
+    pub prefixlen: String,
+    pub gateway: String,
+}
+
+/// 零依赖通配匹配（对齐 Python `fnmatchcase`：`*`、`?`、`[abc]`/`[!a-z]`）。
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn inner(p: &[char], t: &[char]) -> bool {
+        if p.is_empty() {
+            return t.is_empty();
+        }
+        match p[0] {
+            '*' => {
+                let mut skip = 1;
+                while skip < p.len() && p[skip] == '*' {
+                    skip += 1;
+                }
+                for i in 0..=t.len() {
+                    if inner(&p[skip..], &t[i..]) {
+                        return true;
+                    }
+                }
+                false
+            }
+            '?' => !t.is_empty() && inner(&p[1..], &t[1..]),
+            '[' => {
+                if t.is_empty() {
+                    return false;
+                }
+                let mut idx = 1;
+                let negate = idx < p.len() && (p[idx] == '!' || p[idx] == '^');
+                if negate {
+                    idx += 1;
+                }
+                let mut matched = false;
+                let mut closed = false;
+                let start = idx;
+                while idx < p.len() {
+                    if p[idx] == ']' && idx > start {
+                        closed = true;
+                        break;
+                    }
+                    if idx + 2 < p.len() && p[idx + 1] == '-' && p[idx + 2] != ']' {
+                        if t[0] >= p[idx] && t[0] <= p[idx + 2] {
+                            matched = true;
+                        }
+                        idx += 3;
+                    } else {
+                        if t[0] == p[idx] {
+                            matched = true;
+                        }
+                        idx += 1;
+                    }
+                }
+                if !closed {
+                    return t[0] == '[' && inner(&p[1..], &t[1..]);
+                }
+                let ok = if negate { !matched } else { matched };
+                ok && inner(&p[idx + 1..], &t[1..])
+            }
+            ch => !t.is_empty() && t[0] == ch && inner(&p[1..], &t[1..]),
+        }
+    }
+    inner(&p, &t)
+}
+
+/// 从 `networkmgr_ignore_interfaces` 与可选文件内容解析去重后的忽略规则列表。
+pub fn parse_unmanaged_patterns(rc_val: &str, file_content: Option<&str>) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for token in rc_val.split(|c: char| c.is_whitespace() || c == ',') {
+        let token = token.trim();
+        if !token.is_empty() && !patterns.iter().any(|p| p == token) {
+            patterns.push(token.to_string());
+        }
+    }
+    if let Some(content) = file_content {
+        for line in content.lines() {
+            let entry = line.split('#').next().unwrap_or("").trim();
+            if !entry.is_empty() && !patterns.iter().any(|p| p == entry) {
+                patterns.push(entry.to_string());
+            }
+        }
+    }
+    patterns
+}
+
+/// 判断接口名是否命中任一忽略规则。
+pub fn is_interface_unmanaged(nic: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| glob_match(pattern, nic))
+}
+
+/// 更新 `networkmgr_ignore_interfaces` 变量值；为空时返回 `Ok(None)` 表示应 `sysrc -x`。
+pub fn update_unmanaged_rc_value(
+    existing_rc_val: &str,
+    nic: &str,
+    managed: bool,
+) -> Result<Option<String>, String> {
+    let valid_nic = validate::interface(nic)?;
+    let mut entries: Vec<String> = existing_rc_val
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if managed {
+        entries.retain(|entry| entry != &valid_nic);
+    } else if !entries.iter().any(|entry| entry == &valid_nic) {
+        entries.push(valid_nic);
+    }
+    if entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(entries.join(" ")))
+    }
+}
+
+/// 当重新启用管理时，从 `/usr/local/etc/networkmgr/unmanaged` 中移除精确匹配行。
+pub fn remove_unmanaged_file_entry(file_content: &str, nic: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for line in file_content.lines() {
+        let entry = line.split('#').next().unwrap_or("").trim();
+        if entry == nic {
+            changed = true;
+            continue;
+        }
+        out.push(line);
+    }
+    if !changed {
+        return None;
+    }
+    if out.is_empty() {
+        Some(String::new())
+    } else {
+        let mut joined = out.join("\n");
+        joined.push('\n');
+        Some(joined)
+    }
+}
+
+/// 解析 `<rc_nic>.routes` 文件中的 IPv4 与 IPv6 静态路由。
+pub fn parse_interface_routes(text: &str) -> (Vec<Ipv4Route>, Vec<Ipv6Route>) {
+    let mut r4 = Vec::new();
+    let mut r6 = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let parts: Vec<&str> = val.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        match key.trim() {
+            "ipv4_route" => r4.push(Ipv4Route {
+                network: parts[0].to_string(),
+                netmask: parts[1].to_string(),
+                gateway: parts[2].to_string(),
+            }),
+            "ipv6_route" => r6.push(Ipv6Route {
+                network: parts[0].to_string(),
+                prefixlen: parts[1].trim_start_matches('/').to_string(),
+                gateway: parts[2].to_string(),
+            }),
+            _ => {}
+        }
+    }
+    (r4, r6)
+}
+
+/// 校验并渲染 `<rc_nic>.routes` 文件内容。
+pub fn render_interface_routes(
+    nic: &str,
+    r4: &[Ipv4Route],
+    r6: &[Ipv6Route],
+) -> Result<String, String> {
+    let valid_nic = validate::interface(nic)?;
+    let rc_nic = validate::rc_conf_interface(&valid_nic);
+    let mut lines = vec![format!("# Static routes for {rc_nic}")];
+    for rt in r4 {
+        let net = validate::ipv4_address(&rt.network, "Static Route Network")?;
+        let mask = validate::ipv4_netmask(&rt.netmask)?;
+        let gw = validate::ipv4_address(&rt.gateway, "Static Route Gateway")?;
+        lines.push(format!("ipv4_route = {net},{mask},{gw}"));
+    }
+    for rt6 in r6 {
+        let raw_net = rt6.network.split('/').next().unwrap_or(&rt6.network);
+        let net6 = validate::ipv6_address(raw_net, "IPv6 Static Route Prefix", false)?;
+        let plen = validate::ipv6_prefixlen(rt6.prefixlen.trim_start_matches('/'))?;
+        let gw6 = validate::ipv6_address(&rt6.gateway, "IPv6 Static Route Gateway", true)?;
+        lines.push(format!("ipv6_route = {net6},{plen},{gw6}"));
+    }
+    lines.push(String::new());
+    Ok(lines.join("\n"))
+}
+
+fn is_nm_route_token(token: &str, prefix: &str) -> bool {
+    token
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 生成与 FreeBSD `rc.conf` 同步的静态路由 `(set_pairs, unset_vars)` 变更计划。
+///
+/// 仅替换当前接口的 `nm_<rc_nic>_<idx>` / `nm6_<rc_nic>_<idx>`，保留其他接口或手写路由。
+pub fn plan_rc_conf_routes(
+    rc_nic: &str,
+    cur_static_routes: &str,
+    cur_ipv6_static_routes: &str,
+    r4: &[Ipv4Route],
+    r6: &[Ipv6Route],
+) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+    if !rc_conf_name_is_safe(rc_nic) {
+        return Err(ConfigError::UnsafeName(rc_nic.to_string()).to_string());
+    }
+    let mut sets = Vec::new();
+    let mut unsets = Vec::new();
+
+    let prefix4 = format!("nm_{rc_nic}_");
+    let mut kept4: Vec<String> = Vec::new();
+    let cur4: Vec<&str> = cur_static_routes.split_whitespace().collect();
+    for tok in &cur4 {
+        if is_nm_route_token(tok, &prefix4) {
+            unsets.push(format!("route_{tok}"));
+        } else {
+            kept4.push((*tok).to_string());
+        }
+    }
+    for (idx, rt) in r4.iter().enumerate() {
+        let net = validate::ipv4_address(&rt.network, "Static Route Network")?;
+        let mask = validate::ipv4_netmask(&rt.netmask)?;
+        let gw = validate::ipv4_address(&rt.gateway, "Static Route Gateway")?;
+        let rname = format!("{prefix4}{idx}");
+        let var = format!("route_{rname}");
+        let val = format!("-net {net} {gw} {mask}");
+        rc_conf_assignment(&var, &val).map_err(|e| e.to_string())?;
+        sets.push((var, val));
+        kept4.push(rname);
+    }
+    if !kept4.is_empty() {
+        let val = kept4.join(" ");
+        rc_conf_assignment("static_routes", &val).map_err(|e| e.to_string())?;
+        sets.push(("static_routes".to_string(), val));
+    } else if !cur4.is_empty() {
+        unsets.push("static_routes".to_string());
+    }
+
+    let prefix6 = format!("nm6_{rc_nic}_");
+    let mut kept6: Vec<String> = Vec::new();
+    let cur6: Vec<&str> = cur_ipv6_static_routes.split_whitespace().collect();
+    for tok in &cur6 {
+        if is_nm_route_token(tok, &prefix6) {
+            unsets.push(format!("ipv6_route_{tok}"));
+        } else {
+            kept6.push((*tok).to_string());
+        }
+    }
+    for (idx, rt6) in r6.iter().enumerate() {
+        let raw_net = rt6.network.split('/').next().unwrap_or(&rt6.network);
+        let net6 = validate::ipv6_address(raw_net, "IPv6 Static Route Prefix", false)?;
+        let plen = validate::ipv6_prefixlen(rt6.prefixlen.trim_start_matches('/'))?;
+        let gw6 = validate::ipv6_address(&rt6.gateway, "IPv6 Static Route Gateway", true)?;
+        let rname6 = format!("{prefix6}{idx}");
+        let var6 = format!("ipv6_route_{rname6}");
+        let val6 = format!("{net6}/{plen} {gw6}");
+        rc_conf_assignment(&var6, &val6).map_err(|e| e.to_string())?;
+        sets.push((var6, val6));
+        kept6.push(rname6);
+    }
+    if !kept6.is_empty() {
+        let val6 = kept6.join(" ");
+        rc_conf_assignment("ipv6_static_routes", &val6).map_err(|e| e.to_string())?;
+        sets.push(("ipv6_static_routes".to_string(), val6));
+    } else if !cur6.is_empty() {
+        unsets.push("ipv6_static_routes".to_string());
+    }
+
+    Ok((sets, unsets))
+}
+
+/// 安全写入 `<dir>/<rc_nic>.routes`（拒绝软链，目录 `0700`、文件 `0600`）。
+pub fn write_interface_routes_file(
+    nic: &str,
+    r4: &[Ipv4Route],
+    r6: &[Ipv6Route],
+    dir: &Path,
+) -> Result<(), String> {
+    let valid_nic = validate::interface(nic)?;
+    let rc_nic = validate::rc_conf_interface(&valid_nic);
+    let content = render_interface_routes(&valid_nic, r4, r6)?;
+    fs::create_dir_all(dir).map_err(|e| format!("create routes dir failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{rc_nic}.routes"));
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing to write to symlink: {}", path.display()));
+        }
+    }
+    fs::write(&path, content).map_err(|e| format!("write routes file failed: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
 
 /// `rc.conf` 变量名允许的字符，等价 Python 的 `RC_CONF_NAME_REGEX`。
 ///
@@ -712,5 +1049,59 @@ mod tests {
             .collect();
         assert!(!names.contains(&"phase2"));
         assert!(names.contains(&"password"));
+    }
+
+    #[test]
+    fn unmanaged_patterns_match_and_update_safely() {
+        let patterns =
+            parse_unmanaged_patterns("em1, wg*", Some("# comment\ntap0 # inline\nem1\n\n"));
+        assert_eq!(patterns, vec!["em1", "wg*", "tap0"]);
+        assert!(is_interface_unmanaged("em1", &patterns));
+        assert!(is_interface_unmanaged("wg0", &patterns));
+        assert!(is_interface_unmanaged("tap0", &patterns));
+        assert!(!is_interface_unmanaged("em0", &patterns));
+
+        assert_eq!(
+            update_unmanaged_rc_value("em1", "em2", false).unwrap(),
+            Some("em1 em2".to_string())
+        );
+        assert_eq!(update_unmanaged_rc_value("em1", "em1", true).unwrap(), None);
+        assert!(update_unmanaged_rc_value("em1", "em0;reboot", false).is_err());
+        assert_eq!(
+            remove_unmanaged_file_entry("# keep\nem1\nem2\n", "em1"),
+            Some("# keep\nem2\n".to_string())
+        );
+    }
+
+    #[test]
+    fn static_routes_roundtrip_and_plan_preserves_other_interfaces() {
+        let r4 = vec![Ipv4Route {
+            network: "10.8.0.0".to_string(),
+            netmask: "24".to_string(),
+            gateway: "192.168.1.1".to_string(),
+        }];
+        let r6 = vec![Ipv6Route {
+            network: "fd00:10::".to_string(),
+            prefixlen: "64".to_string(),
+            gateway: "fd00::1".to_string(),
+        }];
+        let rendered = render_interface_routes("em0.10", &r4, &r6).unwrap();
+        let (parsed4, parsed6) = parse_interface_routes(&rendered);
+        assert_eq!(parsed4[0].netmask, "255.255.255.0");
+        assert_eq!(parsed6[0].prefixlen, "64");
+
+        let (sets, unsets) =
+            plan_rc_conf_routes("em0_10", "custom nm_em0_10_0", "nm6_em0_10_0", &r4, &[]).unwrap();
+        assert!(unsets.contains(&"route_nm_em0_10_0".to_string()));
+        assert!(unsets.contains(&"ipv6_route_nm6_em0_10_0".to_string()));
+        assert!(unsets.contains(&"ipv6_static_routes".to_string()));
+        assert!(sets.contains(&(
+            "route_nm_em0_10_0".to_string(),
+            "-net 10.8.0.0 192.168.1.1 255.255.255.0".to_string(),
+        )));
+        assert!(sets.contains(&(
+            "static_routes".to_string(),
+            "custom nm_em0_10_0".to_string(),
+        )));
     }
 }

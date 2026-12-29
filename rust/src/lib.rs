@@ -11,5 +11,6 @@ pub mod ifconfig;
 pub mod state;
 pub mod sys;
 pub mod validate;
+pub mod vpn;
 pub mod wg;
 pub mod wpa;
