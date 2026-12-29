@@ -407,3 +407,308 @@ msgstr "浏览"
 msgid "Select Certificate"
 msgstr "选择证书"
 
+msgid "+ Add"
+msgstr "+ 添加"
+
+msgid "Actions"
+msgstr "操作"
+
+msgid "Active Connections & Interfaces"
+msgstr "活动连接与接口"
+
+msgid "Address, gateway and DNS are obtained automatically via DHCP."
+msgstr "地址、网关和 DNS 通过 DHCP 自动获取。"
+
+msgid "Applied Changes"
+msgstr "已应用的更改"
+
+msgid "Applied successfully."
+msgstr "已成功应用。"
+
+msgid "Backends:"
+msgstr "后端："
+
+msgid "CA Certificate"
+msgstr "CA 证书"
+
+msgid "Client Cert"
+msgstr "客户端证书"
+
+msgid "Configure"
+msgstr "配置"
+
+msgid "Configured Tunnels"
+msgstr "已配置隧道"
+
+msgid "Create VPN Profile"
+msgstr "创建 VPN 配置"
+
+msgid "DEFAULT ROUTE"
+msgstr "默认路由"
+
+msgid "DNS SERVERS"
+msgstr "DNS 服务器"
+
+msgid "Default"
+msgstr "默认"
+
+msgid "Default gateway (leave blank to keep existing)"
+msgstr "默认网关（留空保留现有）"
+
+msgid "Deleted"
+msgstr "已删除"
+
+msgid "Detected"
+msgstr "已识别"
+
+msgid "Disable"
+msgstr "禁用"
+
+msgid "Dry run (pass --apply to write)."
+msgstr "试运行（传入 --apply 才会写入）。"
+
+msgid "Dry-run Preview"
+msgstr "试运行预览"
+
+msgid "EAP Method"
+msgstr "EAP 方法"
+
+msgid "ETHERNET"
+msgstr "以太网"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Forget"
+msgstr "忘记"
+
+msgid "GATEWAY / DNS"
+msgstr "网关 / DNS"
+
+msgid "Gateway / Endpoint"
+msgstr "网关 / 端点"
+
+msgid "INTERFACES"
+msgstr "网络接口"
+
+msgid "IPv4 address"
+msgstr "IPv4 地址"
+
+msgid "IPv6 address is configured automatically via SLAAC (rtsold)."
+msgstr "IPv6 地址通过 SLAAC (rtsold) 自动配置。"
+
+msgid "Identity"
+msgstr "身份"
+
+msgid "Ignore"
+msgstr "忽略"
+
+msgid "Ignored"
+msgstr "已忽略"
+
+msgid "Import VPN Configuration (.ovpn / .conf / .ipsec / .sswan)"
+msgstr "导入 VPN 配置 (.ovpn / .conf / .ipsec / .sswan)"
+
+msgid "Installed"
+msgstr "已安装"
+
+msgid "Interface / Profile"
+msgstr "接口 / 配置"
+
+msgid "Manage"
+msgstr "管理"
+
+msgid "Managed"
+msgstr "已纳管"
+
+msgid "Missing"
+msgstr "未安装"
+
+msgid "Mode / Status"
+msgstr "方式 / 状态"
+
+msgid "Network Overview"
+msgstr "网络总览"
+
+msgid "New Tunnel"
+msgstr "新建隧道"
+
+msgid "No VPN tunnels configured yet. Use Import VPN or New Tunnel above."
+msgstr "尚未配置 VPN 隧道。请使用上方的“导入 VPN”或“新建隧道”。"
+
+msgid "Not connected"
+msgstr "未连接"
+
+msgid "Offline config fallback"
+msgstr "离线配置回退"
+
+msgid "Open VPN"
+msgstr "打开 VPN"
+
+msgid "Overview"
+msgstr "总览"
+
+msgid "Password"
+msgstr "密码"
+
+msgid "Peer Public Key"
+msgstr "对端公钥"
+
+msgid "Phase 2"
+msgstr "第 2 阶段"
+
+msgid "Port"
+msgstr "端口"
+
+msgid "Primary DNS"
+msgstr "首选 DNS"
+
+msgid "Profile Name"
+msgstr "配置名称"
+
+msgid "Protocol"
+msgstr "协议"
+
+msgid "Routing Snapshot (netstat -rn)"
+msgstr "路由快照 (netstat -rn)"
+
+msgid "SSID is required."
+msgstr "必须填写 SSID。"
+
+msgid "STATE / MEDIA"
+msgstr "状态 / 媒体"
+
+msgid "Save & Connect"
+msgstr "保存并连接"
+
+msgid "Save Imported Profile"
+msgstr "保存导入的配置"
+
+msgid "Save Tunnel"
+msgstr "保存隧道"
+
+msgid "Secondary DNS"
+msgstr "备用 DNS"
+
+msgid "Stripped unsafe OpenVPN directives"
+msgstr "已过滤危险 OpenVPN 指令"
+
+msgid "Tunnel Address"
+msgstr "隧道地址"
+
+msgid "VPN TUNNELS"
+msgstr "VPN 隧道"
+
+msgid "VPN action completed."
+msgstr "VPN 操作已完成。"
+
+msgid "Validation Errors"
+msgstr "校验错误"
+
+msgid "WI-FI"
+msgstr "Wi-Fi"
+
+msgid "Wi-Fi Network Credentials"
+msgstr "Wi-Fi 网络凭据"
+
+msgid "ignored rules"
+msgstr "条忽略规则"
+
+msgid "Connect %s"
+msgstr "连接 %s"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Connecting"
+msgstr "正在连接"
+
+msgid "Delete"
+msgstr "删除"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Disconnect"
+msgstr "断开"
+
+msgid "Disconnect %s"
+msgstr "断开 %s"
+
+msgid "Disconnected"
+msgstr "已断开"
+
+msgid "IPv4 / Gateway"
+msgstr "IPv4 / 网关"
+
+msgid "IPv4 Settings"
+msgstr "IPv4 设置"
+
+msgid "IPv6"
+msgstr "IPv6"
+
+msgid "IPv6 Settings"
+msgstr "IPv6 设置"
+
+msgid "Import VPN..."
+msgstr "导入 VPN..."
+
+msgid "Name"
+msgstr "名称"
+
+msgid "NetworkMgr"
+msgstr "NetworkMgr"
+
+msgid "No saved Wi-Fi networks found."
+msgstr "未找到已保存的 Wi-Fi 网络。"
+
+msgid "Pre-Shared Key (PSK)"
+msgstr "预共享密钥 (PSK)"
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Remove"
+msgstr "移除"
+
+msgid "Saved Wi-Fi Networks"
+msgstr "已保存的 Wi-Fi 网络"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Static Routes (IPv4)"
+msgstr "静态路由 (IPv4)"
+
+msgid "Static Routes (IPv6)"
+msgstr "静态路由 (IPv6)"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Type"
+msgstr "类型"
+
+msgid "Unmanaged"
+msgstr "不受管理"
+
+msgid "Unplug"
+msgstr "未插线"
+
+msgid "Username"
+msgstr "用户名"
+
+msgid "VPN Connections"
+msgstr "VPN 连接"
+
+msgid "Gateway"
+msgstr "网关"
+
+msgid "IPv4 / IPv6"
+msgstr "IPv4 / IPv6"
+
+msgid "Key Password"
+msgstr "私钥密码"
+
+msgid "Private Key"
+msgstr "私钥"

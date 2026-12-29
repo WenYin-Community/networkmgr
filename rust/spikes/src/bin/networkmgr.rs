@@ -81,6 +81,7 @@ enum Action {
     Scan(String),
     ConnectHidden(String),
     Configure(String),
+    OpenSettings,
     Disconnect(String),
     FixWpaCtrl,
     Disable(String),
@@ -97,6 +98,16 @@ enum Action {
     },
     WgUp(String),
     WgDown(String),
+    VpnUp {
+        kind: networkmgr_core::vpn::VpnKind,
+        id: String,
+        path: String,
+        protocol: String,
+    },
+    VpnDown {
+        kind: networkmgr_core::vpn::VpnKind,
+        id: String,
+    },
 }
 
 /// 工作线程发回主线程的事件。
@@ -162,6 +173,7 @@ struct Snapshot {
     saved: Vec<SavedNetwork>,
     scans: Vec<ScanResult>,
     tunnels: WgDictionary,
+    extra_vpns: Vec<networkmgr_core::vpn::VpnProfile>,
     /// 无线已启用但 `wpa_cli` 连不上 daemon（通常是缺 ctrl_interface）。
     wpa_unavailable: bool,
 }
@@ -169,7 +181,13 @@ struct Snapshot {
 fn gather() -> Snapshot {
     let runner = RealRunner::new();
     let sys = Sys::new(&runner);
-    let state = sys.tray_state();
+    let raw_state = sys.tray_state();
+    // 对齐上游 PR #136：被忽略网卡不出现在托盘状态中。
+    let unmanaged = sys.unmanaged_patterns();
+    let state = match raw_state.card.as_deref() {
+        Some(card) if config::is_interface_unmanaged(card, &unmanaged) => TrayState::no_card(),
+        _ => raw_state,
+    };
 
     let mut saved = Vec::new();
     let mut scans = Vec::new();
@@ -193,12 +211,18 @@ fn gather() -> Snapshot {
         Some(&raw_service)
     });
     let tunnels = wg::build_dictionary(&service, &sys.wg_configs(Path::new(WG_CONFIG_DIR)));
+    let extra_vpns = sys
+        .all_vpn_profiles()
+        .into_iter()
+        .filter(|p| p.kind != networkmgr_core::vpn::VpnKind::WireGuard)
+        .collect();
 
     Snapshot {
         state,
         saved,
         scans,
         tunnels,
+        extra_vpns,
         wpa_unavailable,
     }
 }
@@ -268,6 +292,34 @@ fn build_menu(snapshot: &Snapshot) -> (Menu, HashMap<String, Action>) {
                     menu,
                     &format!("{} {}", networkmgr_core::tr!("Enable"), config.info),
                     Action::WgUp(device.clone())
+                );
+            }
+        }
+        let _ = menu.append(&PredefinedMenuItem::separator());
+    }
+
+    if !snapshot.extra_vpns.is_empty() {
+        title!(menu, networkmgr_core::tr!("VPN Connections"));
+        for profile in &snapshot.extra_vpns {
+            if profile.connected {
+                add!(
+                    menu,
+                    &networkmgr_core::tr!("Disconnect %s").replace("%s", &profile.name),
+                    Action::VpnDown {
+                        kind: profile.kind,
+                        id: profile.id.clone(),
+                    }
+                );
+            } else {
+                add!(
+                    menu,
+                    &networkmgr_core::tr!("Connect %s").replace("%s", &profile.name),
+                    Action::VpnUp {
+                        kind: profile.kind,
+                        id: profile.id.clone(),
+                        path: profile.path.clone(),
+                        protocol: profile.protocol.clone(),
+                    }
                 );
             }
         }
@@ -387,6 +439,7 @@ fn build_menu(snapshot: &Snapshot) -> (Menu, HashMap<String, Action>) {
     }
 
     let _ = menu.append(&PredefinedMenuItem::separator());
+    add!(menu, networkmgr_core::tr!("Settings"), Action::OpenSettings);
     add!(
         menu,
         networkmgr_core::tr!("Restart Networking"),
@@ -528,6 +581,43 @@ fn dispatch(action: Action, tx: &mpsc::Sender<UiRequest>) {
                 let _ = tx.send(UiRequest::Refresh);
             });
         }
+        Action::VpnUp {
+            kind,
+            id,
+            path,
+            protocol,
+        } => {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let runner = RealRunner::new();
+                let sys = Sys::new(&runner);
+                let res = match kind {
+                    networkmgr_core::vpn::VpnKind::OpenVpn => sys.openvpn_connect(&id, &path),
+                    networkmgr_core::vpn::VpnKind::Ipsec => sys.ipsec_connect(&id, &protocol),
+                    networkmgr_core::vpn::VpnKind::WireGuard => sys.wg_quick("up", &id),
+                };
+                if let Err(error) = res {
+                    let _ = tx.send(UiRequest::Notice(format!("VPN {id}: {error}")));
+                }
+                let _ = tx.send(UiRequest::Refresh);
+            });
+        }
+        Action::VpnDown { kind, id } => {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let runner = RealRunner::new();
+                let sys = Sys::new(&runner);
+                let res = match kind {
+                    networkmgr_core::vpn::VpnKind::OpenVpn => sys.openvpn_disconnect(&id),
+                    networkmgr_core::vpn::VpnKind::Ipsec => sys.ipsec_disconnect(&id),
+                    networkmgr_core::vpn::VpnKind::WireGuard => sys.wg_quick("down", &id),
+                };
+                if let Err(error) = res {
+                    let _ = tx.send(UiRequest::Notice(format!("VPN {id}: {error}")));
+                }
+                let _ = tx.send(UiRequest::Refresh);
+            });
+        }
         other => {
             let tx = tx.clone();
             thread::spawn(move || {
@@ -604,6 +694,15 @@ fn execute(action: Action) {
         }
         Action::Configure(nic) => {
             open_configuration(&nic);
+        }
+        Action::OpenSettings => {
+            for program in CONFIG_WINDOW_CANDIDATES {
+                if std::process::Command::new(program).spawn().is_ok() {
+                    println!("networkmgr: opened settings via {program}");
+                    return;
+                }
+            }
+            eprintln!("networkmgr: settings window not found");
         }
         Action::WgUp(device) => {
             let _ = sys.wg_quick("up", &device);
@@ -1912,6 +2011,7 @@ mod tests {
                 enterprise: false,
             }],
             tunnels: wg::build_dictionary("YES", &[]),
+            extra_vpns: Vec::new(),
             wpa_unavailable: false,
         }
     }
