@@ -1280,3 +1280,29 @@ VM 换成 MATE 桌面后，zemin 以普通用户运行 `networkmgr-rust` 报
 
 老机器要跑一次 `apply-config --fix-wpa-ctrl` 补上 `ctrl_interface_group=wheel`，
 再 `service wpa_supplicant restart`；否则 socket 仍归 root，普通用户读不了。
+
+---
+
+## 46. 0.3.0：同步上游主线特性与高信息密度界面重设计（2026-12-29）
+
+同步上游 `master`（`670dd45..881882f`）新增功能，并将配置窗口全面重设计为高信息密度面板，补齐多语言翻译。
+
+### 核心改动
+
+- **上游主线特性同步（`2c3b421`）**：
+  - `devd.rs`：新声明有线/无线接口默认写入 `ifconfig_<nic>_ipv6=inet6 accept_rtadv`（PR #139），跳过 unmanaged 接口（PR #136）。
+  - `config.rs` / `sys.rs` / `apply-config.rs`：新增 `networkmgr_ignore_interfaces`、`--set-managed`、IPv4/IPv6 静态路由持久化（`0600 root:wheel`）与 `--route4`/`--route6`；静态 IPv4 未填网关时保留现有 `defaultrouter`。
+  - `wpa.rs`：新增离线 `wpa_supplicant.conf` 已保存 SSID 回退解析。
+  - `vpn.rs`（新建）：支持 WireGuard / OpenVPN / IPsec-L2TP 发现、OpenVPN 24 条危险指令净化导入、基础配置生成与防路径穿越/拒软链安全写盘。
+- **高信息密度 UI 与托盘/翻译同步（`99820a3`）**：
+  - `config-window.rs`：960×640 三区布局（220px 左侧实时状态导航栏 + 42px 顶部动作栏 + 全宽卡片工作区），4 列等高 KPI、5 列双行连接总表、过滤 loopback 与空协议段的路由快照、EAP-TLS 完整证书/私钥与密钥密码选择、静态路由左对齐列标签、明暗高对比主题与 `SPIKE_SECONDS` 定时重绘退出。
+  - `networkmgr.rs`：过滤 unmanaged 网卡，新增 `Settings` 入口与 OpenVPN/IPsec 启停项。
+  - `po/`：扩展至 10 种语言（新增 `es.po`、`it_IT.po`、`pl.po`、`zh_TW.po` 并补齐 `zh_CN.po`/`zh_TW.po` 全部 Rust UI 词条）。
+
+### 验证与发布
+
+- **测试与格式**：`networkmgr-core` 113 个测试全通过，`networkmgr-spikes` 11 个测试全通过，`config-window` 0 warning，10 个 `.po` `msgfmt --check` 全通过。
+- **FreeBSD 15.2 VM 实机验证**（宿主机交叉编译后拷入 VM，未在 VM 内编译）：
+  - 总览暗色、有线暗色/浅色、VPN 暗色 4 组截图均通过目视审查且 `SPIKE_SECONDS` 定时退出正常；
+  - 临时 `epair0a` 实机冒烟通过（静态 IPv4 无网关保留 `defaultrouter`、静态路由 `0600` 落盘、unmanaged 开关与 `dump-state` 过滤、`networkmgr-devd attach` 默认 SLAAC、`networkmgr` 托盘 5 秒存活 `tray ready`），测后已销毁并逐字节还原 `/etc/rc.conf` 与 `/etc/resolv.conf`。
+- **版本与发布**：升级至 `0.3.0`（同步 `rust/Cargo.toml`、`rust/Cargo.lock`、`rust/spikes/Cargo.toml`、`rust/spikes/Cargo.lock` 与 `.github/workflows/release.yml`），修正 Release 工作流 `--notes-file` 为 `docs/RELEASE-${VERSION}.md`。

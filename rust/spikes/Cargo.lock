@@ -1899,11 +1899,11 @@ dependencies = [
 
 [[package]]
 name = "networkmgr-core"
-version = "0.2.3"
+version = "0.3.0"
 
 [[package]]
 name = "networkmgr-spikes"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "gtk",

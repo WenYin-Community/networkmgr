@@ -4,23 +4,23 @@
 并尽量保持原项目的外部契约：安装路径、sudoers、devd 事件、`rc.conf`、
 `wpa_supplicant.conf`、XDG 自启动与 gettext 翻译。
 
-> **0.2.3 预览版已发布**：GitHub Releases 提供 FreeBSD 15 的 **amd64** `.pkg`
+> **0.3.0 预览版已发布**：GitHub Releases 提供 FreeBSD 15 的 **amd64** `.pkg`
 > （见 [Releases](https://github.com/wenyinos/networkmgr/releases)；aarch64 在 arm64
 > runner 上构建超时，暂未发布，需要时用 `workflow_dispatch` 的 `arch=aarch64` 单独补）。
 > 包名 **`networkmgr-rust`**，可与官方 Python 版 `networkmgr` 同时安装；
 > 尚未进入 FreeBSD port。
 
-## 安装（0.2.3）
+## 安装（0.3.0）
 
 ```sh
-sudo pkg add ./networkmgr-rust-0.2.3-amd64.pkg
+sudo pkg add ./networkmgr-rust-0.3.0-amd64.pkg
 # 或
-sudo pkg install -y ./networkmgr-rust-0.2.3-amd64.pkg
+sudo pkg install -y ./networkmgr-rust-0.3.0-amd64.pkg
 ```
 
-安装后从应用菜单启动「NetworkMgr (Rust)」，或运行 `sudo networkmgr-rust`。
+安装后从应用菜单启动「NetworkMgr (Rust)」，或运行 `networkmgr-rust`。
 卸载用 `sudo pkg delete -y networkmgr-rust`。发布说明见
-[`docs/RELEASE-0.2.3.md`](docs/RELEASE-0.2.3.md)。
+[`docs/RELEASE-0.3.0.md`](docs/RELEASE-0.3.0.md)。
 
 与 Python 版共存：二进制是 `networkmgr-rust` / `networkmgr_configuration-rust`，
 desktop 放在 `share/applications`（不写 autostart），sudoers 与 devd 规则用独立文件，
@@ -32,8 +32,8 @@ gettext domain 是 `NetworkMgr-rust`。要接管 devd 事件时，把
 | 路径 | 说明 |
 |---|---|
 | [`docs/RUST_REWRITE_PLAN.md`](docs/RUST_REWRITE_PLAN.md) | 完整方案：外部契约冻结、四阶段迁移、A/B/C 验收矩阵、风险登记、ADR、实测记录 |
-| [`rust/`](rust/) | 零依赖 `networkmgr-core`：**104 个契约测试**，覆盖配置校验、`wpa_cli` 输出解析、`ifconfig` / `netstat` / `sysrc` 解析、`rc.conf` / `resolv.conf` 安全写入、WireGuard、托盘状态聚合、MO 翻译目录、devd 事件处理、命令执行层；含 `dump-state`、`apply-config`、`networkmgr-devd` 三个二进制 |
-| [`rust/spikes/`](rust/spikes/) | 四个 GUI 程序（12 个测试）：eframe/glow 最小窗口、tray-icon 原生菜单托盘、配置窗口（COSMIC 风格，明暗双主题 + IPv4/IPv6 校验预览）、托盘主程序（动态子菜单、30 秒刷新、扫描连接与 Forget、gettext 菜单） |
+| [`rust/`](rust/) | 零依赖 `networkmgr-core`：**113 个契约测试**，覆盖配置校验、`wpa_cli` 解析与离线回退、`ifconfig` / `netstat` / `sysrc` 解析、`rc.conf` / `resolv.conf` / 静态路由安全写入、Unmanaged 过滤、默认 SLAAC、多协议 VPN（WireGuard / OpenVPN / IPsec-L2TP）、托盘状态聚合、MO 翻译目录、devd 事件处理、命令执行层；含 `dump-state`、`apply-config`、`networkmgr-devd` 三个二进制 |
+| [`rust/spikes/`](rust/spikes/) | 四个 GUI 程序（**11 个测试**）：eframe/glow 最小窗口、tray-icon 原生菜单托盘、高信息密度配置窗口（960×640 三区布局，明暗双主题 + 总览 / 网卡 / 多协议 VPN + 静态路由 + EAP-TLS 完整证书/私钥选择）、托盘主程序（动态子菜单、30 秒刷新、unmanaged 过滤、`Settings` 与多协议 VPN 启停、gettext 菜单） |
 | [`.github/workflows/freebsd-rust.yml`](.github/workflows/freebsd-rust.yml) | 远端 FreeBSD 15.1 构建：core 测试 + 全部 GUI 程序，产出七个 FreeBSD 二进制 |
 | [`.github/workflows/release.yml`](.github/workflows/release.yml) | tag 或手动触发：构建 `.pkg` 并创建 GitHub Release；`arch` 可选 `both`/`amd64`/`aarch64`，aarch64 失败不再拖住 amd64 发布 |
 | [`rust/spikes/deploy-to-vm.sh`](rust/spikes/deploy-to-vm.sh) | 把 CI 产物拷进 `freebsd15` VM 实跑验收 |
@@ -41,8 +41,9 @@ gettext domain 是 `NetworkMgr-rust`。要接管 devd 事件时，把
 
 ## 界面预览
 
-配置窗口（阶段 2）已按 COSMIC / iced 视觉重做，左侧三个页签分别是有线、无线与 VPN，
-明暗切换固定在左下角：
+配置窗口（0.3.0）已升级为 **960×640 三区高信息密度面板**：左侧 220px 实时状态导航栏
+（总览 / 以太网 / Wi-Fi / VPN 隧道），右侧顶部 42px 动作栏与 100% 全宽自适应卡片工作区，
+明暗切换与刷新按钮固定在左下角。下方仍保留早期阶段 2 的界面截图作为参考：
 
 | 以太网（浅色） | Wi-Fi（深色） |
 |---|---|
@@ -52,19 +53,20 @@ gettext domain 是 `NetworkMgr-rust`。要接管 devd 事件时，把
 |---|
 | ![WireGuard VPN](docs/images/config-vpn.png) |
 
-> 有线与无线共用地址配置表单；只有无线页显示 Wi-Fi 凭据卡片。窗口固定 800×640，
-> 内容超出时滚动，不裁切字段。
-> 截图来自本机实跑（`LANG=zh_CN.UTF-8`，`NETWORKMGR_PAGE=wire|wireless|vpn`），
-> 不是设计稿；默认 dry-run，只有 `--apply` 才会写入 `rc.conf`、`resolv.conf` 与 wpa 网络块。
+> 窗口支持缩放（最小 820×540），内容超出时滚动，不裁切字段；总览页含 4 列等高 KPI、5 列双行连接总表与精简路由快照，
+> 网卡页支持 IPv4/IPv6 静态路由与 EAP-TLS 证书/私钥选择，VPN 页支持 WireGuard / OpenVPN / IPsec-L2TP 发现、净化导入与新建。
+> 截图来自早期阶段 2 实跑（`LANG=zh_CN.UTF-8`，`NETWORKMGR_PAGE=wire|wireless|vpn`），
+> 默认 dry-run，只有 `--apply` 才会写入 `rc.conf`、`resolv.conf`、路由与 wpa 网络块。
 
-托盘菜单已接入 gettext，按 `LANG` 自动选择现有 7 种翻译。下面是 FreeBSD 15 VM 上
+托盘菜单已接入 gettext，按 `LANG` 自动选择现有 **10 种翻译**。下面是 FreeBSD 15 VM 上
 `LANG=zh_CN.UTF-8` 的实拍：
 
 ![中文托盘菜单](docs/images/tray-menu-zh_CN.png)
 
-> 截图来自本机实跑（`LANG=zh_CN.UTF-8`，`NETWORKMGR_THEME=light|dark`），不是设计稿。
+> 截图来自实跑（`LANG=zh_CN.UTF-8`，`NETWORKMGR_THEME=light|dark`），不是设计稿。
 > 默认 dry-run，只有 `--apply` 才会写入 `rc.conf` 与 `resolv.conf`。
-> 7 种现有语言都已补齐配置窗口条目；`de_DE` 这类区域名会回退到基语言 `de`。
+> 10 种语言（含新增的 `es`、`it_IT`、`pl`、`zh_TW`）均已纳入打包，`zh_CN` 与 `zh_TW` 已补齐全部配置窗口与新增菜单条目；
+> `de_DE` 这类区域名会回退到基语言 `de`。
 >
 > 窗口左上角与桌面快捷方式使用同一套应用图标：`src/icons/scalable/apps/networkmgr.svg`
 > 及其 13 个 hicolor 尺寸；配置窗口内嵌 64×64 RGBA，不依赖图像解码库。
@@ -122,11 +124,12 @@ VM 绿灯不等于验收完成；阶段 3 结束必须同时有 B 与 C 的记�
   root 会在 `$XDG_RUNTIME_DIR/tray-icon` 留下自己属主的缓存目录。**0.2.2 起**启动时
   会自动检查并清理；在此之前的手工办法是 `rm -rf "$XDG_RUNTIME_DIR/tray-icon"`。
   同版修复的还有 30–75 秒启动延迟、只认 Xfce 面板、root 父进程常驻，详见方案第 41 节。
-- **阶段 0 / 1 已完成，阶段 2 主体完成，阶段 3 主体完成**：逻辑层全部移植并在 FreeBSD 上跑通 104 个测试，
-  配置窗口能校验、预览并（`--apply`）真写；托盘支持扫描连接、密码框、Forget 与 gettext 菜单。
-  仍有 300 ms 连接动画、企业级 EAP 凭据收集（引导至配置窗口）未实现。
-- **本地化**：托盘与配置窗口的字符串都已走 `tr!`，7 个现有 `.po` 已补齐配置窗口与新增菜单项；
-  未提供翻译的语言或条目按 gettext 规则回退英文，`de_DE` 这类区域名会回退到 `de`。
+- **阶段 0 / 1 已完成，阶段 2 / 3 主体完成**：逻辑层全部移植（**113 个 core 测试 + 11 个 GUI 测试**），
+  已同步上游主线默认 SLAAC、Unmanaged 接口忽略、静态 IPv4 默认网关保护、IPv4/IPv6 静态路由、离线 Wi-Fi 回退与多协议 VPN；
+  配置窗口重设计为高信息密度面板，支持校验、预览与（`--apply`）真写；托盘支持扫描连接、密码框、Forget、多协议 VPN 启停与 gettext 菜单。
+  仍有 300 ms 连接动画待实现。
+- **本地化**：托盘与配置窗口的字符串都已走 `tr!`，已随包提供 **10 种语言**（含 `es`、`it_IT`、`pl`、`zh_TW`）；
+  `zh_CN` 与 `zh_TW` 已补齐全部 Rust UI 条目，未提供翻译的语言或条目按 gettext 规则回退英文，`de_DE` 这类区域名会回退到 `de`。
 - **尚未进入 FreeBSD port**：以 GitHub Release 的 `.pkg` 发布；
   port 迁移仍需与 `net-mgmt/networkmgr` 维护者协调。
 - 老机器的 `wpa_supplicant.conf` 可能缺 `ctrl_interface`，导致 `wpa_cli` 全链路不可用。
